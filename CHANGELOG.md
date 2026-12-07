@@ -15,6 +15,40 @@ Every release states:
 A **Breaking** section lists each change that makes a config, a request or code that worked
 before fail or act differently, and who it affects.
 
+## [0.6.0] - 2026-12-07
+
+wreq: `OpacityLabs/wreq` `v0.16.3-opacity.1`, the same as 0.5.0.
+Wire format: one key added inside `cookies`, `order`. A config that keeps the default cookie
+settings writes no `cookies` key, so its JSON is unchanged. A reader on 0.5.x ignores `order`, so
+it keeps the other cookie settings and uses the oldest-first order.
+API: `CookieConfig` has a new public field, see Breaking. Four items are new, see Added.
+Profiles: the Safari profiles set `cookies`, and the Chrome and Firefox profiles name the new
+`order` setting, see Profiles.
+
+### Breaking
+- `CookieConfig` has a new public field, `order`. Code that builds a `CookieConfig` with a struct
+  literal and no `..CookieConfig::default()` no longer compiles.
+
+### Added
+- `CookieOrder`: the order of a request's cookies after the longest path. `oldest_first` is
+  RFC 6265, Chrome and Firefox. `newest_first_by_second` is Safari: newest first by the whole
+  second of creation, then by name in byte order.
+- `CookieRank` and `CookieOrder::compare`: a cookie store describes each cookie by its path, name
+  and creation time in microseconds, and sorts with `compare`.
+- `CookieConfig::SAFARI`: one `cookie` field per cookie over HTTP/2, a cookie set again with a new
+  value becomes the newest cookie, the Safari order, and fields under 20 bytes go out as HPACK
+  "never indexed" literals.
+
+### Profiles
+- `safari_26_2`, `safari_ios_26_2`, `safari_ipad_26_2`: `CookieConfig::SAFARI`. These profiles sent
+  one combined `cookie` field over HTTP/2 before.
+- The preset comes from Safari 26.5 and 27.2 on iOS and Safari 27.2 on macOS, captured with
+  Wireshark: layout, order, overwrite, and an HPACK sweep from 2 to 200 bytes. `URLSession` and
+  `WKWebView` on macOS 27.2 send cookies the same way.
+- `chrome_*`, `firefox_*`: the JSON names `"order":"oldest_first"`. The requests do not change.
+- Known gap: as for Chrome and Firefox, http2 0.5.20 sends fields of 20 bytes or more as literals
+  without indexing on every request. Safari indexes them after the first request.
+
 ## [0.5.0] - 2026-11-10
 
 wreq: `OpacityLabs/wreq` `v0.16.3-opacity.1`, the same as 0.4.0. wreq now needs its `cookies`

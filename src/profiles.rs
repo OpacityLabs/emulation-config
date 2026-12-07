@@ -88,9 +88,8 @@ mod tests {
                 Profile::Firefox147Macos
                 | Profile::Firefox147Windows
                 | Profile::FirefoxAndroid135 => CookieConfig::FIREFOX,
-                // Not measured yet, so these keep the default.
                 Profile::Safari26_2 | Profile::SafariIos26_2 | Profile::SafariIpad26_2 => {
-                    CookieConfig::default()
+                    CookieConfig::SAFARI
                 }
             };
             assert_eq!(profile.config().cookies, expected, "{}", profile.as_str());
