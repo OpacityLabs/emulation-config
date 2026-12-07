@@ -1,9 +1,12 @@
 //! How a client sends the cookies from its cookie store.
 //!
-//! Browsers differ here, and a server can see it. Chrome 156 and Firefox 157 both send one
-//! `cookie` field per cookie over HTTP/2 and one combined field over HTTP/1.1, and both sort
-//! longest path first, then oldest first. They differ when a response sets a cookie again with a
+//! Browsers differ here, and a server can see it. Chrome 156, Firefox 157 and Safari 27.2 all
+//! send one `cookie` field per cookie over HTTP/2 and one combined field over HTTP/1.1, and all
+//! sort longest path first. Chrome and Firefox then sort oldest first. Safari sorts newest first
+//! by the whole second, then by name. They also differ when a response sets a cookie again with a
 //! new value, and in how HPACK encodes short cookie fields.
+
+use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 use wreq::{Version, cookie::Cookies, header::HeaderValue};
@@ -28,8 +31,54 @@ string_enum! {
         /// step 11.3, and Firefox.
         KeepCreationTime => "keep_creation_time",
         /// The cookie keeps its creation time only when the value is the same. A new value makes
-        /// it a new cookie, which goes after the others with a path of the same length. Chrome.
+        /// it a new cookie. With [`CookieOrder::OldestFirst`] it goes after the others with a
+        /// path of the same length, as in Chrome. With [`CookieOrder::NewestFirstBySecond`] it
+        /// goes before them, as in Safari.
         RenewOnNewValue => "renew_on_new_value",
+    }
+}
+
+string_enum! {
+    /// The order of a request's cookies. Every rule puts the longest path first.
+    pub enum CookieOrder("cookie order") {
+        /// Then oldest first. RFC 6265, section 5.4, Chrome and Firefox.
+        OldestFirst => "oldest_first",
+        /// Then newest first by the whole second of creation, then by name in byte order. The
+        /// cookies of one response share a second, so they go by name. Safari.
+        NewestFirstBySecond => "newest_first_by_second",
+    }
+}
+
+/// One cookie, as [`CookieOrder::compare`] sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookieRank<'a> {
+    /// The cookie's path.
+    pub path: &'a str,
+    /// The cookie's name.
+    pub name: &'a str,
+    /// When the cookie was created, in microseconds since the Unix epoch. A store gives no two
+    /// cookies the same time, as Chrome and Firefox do, so [`CookieOrder::OldestFirst`] has no
+    /// ties.
+    pub created_micros: u64,
+}
+
+const MICROS_PER_SECOND: u64 = 1_000_000;
+
+impl CookieOrder {
+    /// `Less` when `left` goes before `right` in a request.
+    #[must_use]
+    pub fn compare(self, left: &CookieRank<'_>, right: &CookieRank<'_>) -> Ordering {
+        let longer_path_first = right.path.len().cmp(&left.path.len());
+        longer_path_first.then_with(|| match self {
+            Self::OldestFirst => left.created_micros.cmp(&right.created_micros),
+            Self::NewestFirstBySecond => {
+                let second = |rank: &CookieRank<'_>| rank.created_micros / MICROS_PER_SECOND;
+                // `str` compares by bytes, so `B` goes before `a`.
+                second(right)
+                    .cmp(&second(left))
+                    .then_with(|| left.name.cmp(right.name))
+            }
+        })
     }
 }
 
@@ -54,10 +103,12 @@ impl CookieOverwrite {
 pub struct CookieConfig {
     /// One field, or one field per cookie, over HTTP/2 and HTTP/3.
     pub layout: CookieLayout,
-    /// Whether a cookie set again moves to the end of its group.
+    /// Whether a cookie set again gets a new creation time, which moves it in the `order`.
     pub overwrite: CookieOverwrite,
+    /// The order of a request's cookies.
+    pub order: CookieOrder,
     /// Over HTTP/2 and HTTP/3, a cookie field shorter than this many bytes (`name=value`) goes
-    /// out as an HPACK "never indexed" literal. Firefox uses 20, Chrome `None`.
+    /// out as an HPACK "never indexed" literal. Firefox and Safari use 20, Chrome `None`.
     ///
     /// Every other cookie field goes out as http2 0.5.20 encodes cookies: a literal without
     /// indexing, on every request. Chrome and Firefox add those fields to the HPACK table and
@@ -71,6 +122,7 @@ impl Default for CookieConfig {
         Self {
             layout: CookieLayout::Combined,
             overwrite: CookieOverwrite::KeepCreationTime,
+            order: CookieOrder::OldestFirst,
             never_index_below: None,
         }
     }
@@ -81,6 +133,7 @@ impl CookieConfig {
     pub const CHROME: Self = Self {
         layout: CookieLayout::Split,
         overwrite: CookieOverwrite::RenewOnNewValue,
+        order: CookieOrder::OldestFirst,
         never_index_below: None,
     };
 
@@ -88,6 +141,17 @@ impl CookieConfig {
     pub const FIREFOX: Self = Self {
         layout: CookieLayout::Split,
         overwrite: CookieOverwrite::KeepCreationTime,
+        order: CookieOrder::OldestFirst,
+        never_index_below: Some(20),
+    };
+
+    /// Safari, measured on Safari 26.5 and 27.2 on iOS and 27.2 on macOS. `URLSession` and
+    /// `WKWebView` on macOS 27.2 send cookies the same way, because `CFNetwork` builds the fields
+    /// for all of them.
+    pub const SAFARI: Self = Self {
+        layout: CookieLayout::Split,
+        overwrite: CookieOverwrite::RenewOnNewValue,
+        order: CookieOrder::NewestFirstBySecond,
         never_index_below: Some(20),
     };
 
@@ -166,7 +230,9 @@ mod tests {
     use pretty_assertions::assert_eq;
     use wreq::{Version, cookie::Cookies};
 
-    use super::{CookieConfig, CookieLayout, CookieOverwrite, cookie_pairs};
+    use super::{
+        CookieConfig, CookieLayout, CookieOrder, CookieOverwrite, CookieRank, cookie_pairs,
+    };
 
     /// The fields of the last probe in the `order` capture: after `z` was set again with a new
     /// value. Chrome sent `b=2`, `a=3`, `z=9`.
@@ -212,6 +278,7 @@ mod tests {
         for config in [
             CookieConfig::CHROME,
             CookieConfig::FIREFOX,
+            CookieConfig::SAFARI,
             CookieConfig::default(),
         ] {
             for version in [Version::HTTP_10, Version::HTTP_11] {
@@ -232,6 +299,19 @@ mod tests {
         // Wireshark showed `s=1` and `n19=…` as "never Indexed" on every request, and `n20=…`
         // as indexed.
         let cookies = CookieConfig::FIREFOX.request_cookies(HPACK_FIELDS, Version::HTTP_2);
+        let expected = [
+            ("s=1".to_owned(), true),
+            ("n19=0123456789abcde".to_owned(), true),
+            ("n20=0123456789abcdef".to_owned(), false),
+        ];
+        assert_eq!(fields(&cookies), expected);
+    }
+
+    #[test]
+    fn safari_never_indexes_the_fields_it_sent_never_indexed() {
+        // Safari 27.2 sent `s=1` and `n19=…` as "never indexed" on every request, and `n20=…`
+        // with incremental indexing, then indexed. A sweep from 2 to 200 bytes put the limit at 20.
+        let cookies = CookieConfig::SAFARI.request_cookies(HPACK_FIELDS, Version::HTTP_2);
         let expected = [
             ("s=1".to_owned(), true),
             ("n19=0123456789abcde".to_owned(), true),
@@ -284,25 +364,106 @@ mod tests {
 
     #[test]
     fn overwrite_rules_match_the_captured_orders() {
-        // `z=1` set again as `z=1` kept its place in both browsers. Set again as `z=9`, it moved
-        // to the end in Chrome and kept its place in Firefox.
+        // `z=1` set again as `z=1` kept its place in Chrome and Firefox. Set again as `z=9`, it
+        // moved to the end in Chrome and kept its place in Firefox. In Safari's `time` capture,
+        // `k=1` set again as `k=1` kept its place, and set again as `k=9` it moved to the front.
         let chrome = CookieConfig::CHROME.overwrite;
         let firefox = CookieConfig::FIREFOX.overwrite;
+        let safari = CookieConfig::SAFARI.overwrite;
         assert!(!chrome.renews_creation_time("1", "1"));
         assert!(chrome.renews_creation_time("1", "9"));
         assert!(!firefox.renews_creation_time("1", "1"));
         assert!(!firefox.renews_creation_time("1", "9"));
+        assert!(!safari.renews_creation_time("1", "1"));
+        assert!(safari.renews_creation_time("1", "9"));
+    }
+
+    /// The names of `cookies`, each a path, a name and a creation time in microseconds, in the
+    /// order `order` sends them.
+    fn sorted(
+        order: CookieOrder,
+        cookies: &[(&'static str, &'static str, u64)],
+    ) -> Vec<&'static str> {
+        let mut ranks = cookies
+            .iter()
+            .map(|&(path, name, created_micros)| CookieRank {
+                path,
+                name,
+                created_micros,
+            })
+            .collect::<Vec<_>>();
+        ranks.sort_by(|left, right| order.compare(left, right));
+        ranks.into_iter().map(|rank| rank.name).collect()
+    }
+
+    #[test]
+    fn oldest_first_matches_the_chrome_capture() {
+        // `order` scenario: `z`, `b` (path `/foo`), `a`, then `z` set again with a new value.
+        // Chrome 156 sent `b=2`, `a=3`, `z=9`.
+        let cookies = [("/", "z", 4), ("/foo", "b", 2), ("/", "a", 3)];
+        assert_eq!(sorted(CookieOrder::OldestFirst, &cookies), ["b", "a", "z"]);
+    }
+
+    #[test]
+    fn safari_orders_one_second_by_name() {
+        // `case` scenario: seven cookies set within one second, in this order. Safari 27.2 sent
+        // `B Z _u a a10 a9 ab`: byte order, so upper case first and `a10` before `a9`.
+        let cookies = ["a10", "Z", "ab", "_u", "B", "a9", "a"]
+            .into_iter()
+            .zip(1..)
+            .map(|(name, created_micros)| ("/", name, created_micros))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sorted(CookieOrder::NewestFirstBySecond, &cookies),
+            ["B", "Z", "_u", "a", "a10", "a9", "ab"]
+        );
+    }
+
+    #[test]
+    fn safari_orders_newer_seconds_first() {
+        // `resolution` scenario through `WKWebView` on macOS 27.2: `a` to `l` set 250 ms apart.
+        // The times are when the server logged each `/set` request, in microseconds past
+        // 13:08 UTC. The probe sent `i j k l e f g h a b c d`.
+        let cookies = [
+            ("/", "a", 36_016_000),
+            ("/", "b", 36_270_000),
+            ("/", "c", 36_523_000),
+            ("/", "d", 36_777_000),
+            ("/", "e", 37_030_000),
+            ("/", "f", 37_283_000),
+            ("/", "g", 37_536_000),
+            ("/", "h", 37_790_000),
+            ("/", "i", 38_045_000),
+            ("/", "j", 38_298_000),
+            ("/", "k", 38_553_000),
+            ("/", "l", 38_806_000),
+        ];
+        assert_eq!(
+            sorted(CookieOrder::NewestFirstBySecond, &cookies),
+            ["i", "j", "k", "l", "e", "f", "g", "h", "a", "b", "c", "d"]
+        );
+    }
+
+    #[test]
+    fn safari_puts_the_longest_path_first() {
+        // `order` scenario: Safari 27.2 sent `b=2` (path `/foo`) first, then `a=3` and `z=9`,
+        // all set within one second.
+        let cookies = [("/", "z", 4), ("/foo", "b", 2), ("/", "a", 3)];
+        assert_eq!(
+            sorted(CookieOrder::NewestFirstBySecond, &cookies),
+            ["b", "a", "z"]
+        );
     }
 
     #[test]
     fn json_names_every_setting() {
-        let json = serde_json::to_string(&CookieConfig::FIREFOX).unwrap();
+        let json = serde_json::to_string(&CookieConfig::SAFARI).unwrap();
         assert_eq!(
             json,
-            r#"{"layout":"split","overwrite":"keep_creation_time","never_index_below":20}"#
+            r#"{"layout":"split","overwrite":"renew_on_new_value","order":"newest_first_by_second","never_index_below":20}"#
         );
         let read: CookieConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(read, CookieConfig::FIREFOX);
+        assert_eq!(read, CookieConfig::SAFARI);
     }
 
     #[test]
@@ -320,7 +481,7 @@ mod tests {
     #[test]
     fn unknown_settings_are_ignored() {
         let read: CookieConfig =
-            serde_json::from_str(r#"{"layout":"split","order":"name"}"#).unwrap();
+            serde_json::from_str(r#"{"layout":"split","a_future_setting":1}"#).unwrap();
         assert_eq!(
             read,
             CookieConfig {
@@ -335,6 +496,7 @@ mod tests {
         for json in [
             r#"{"layout":"per_cookie"}"#,
             r#"{"overwrite":"renew"}"#,
+            r#"{"order":"name"}"#,
             r#"{"never_index_below":-1}"#,
         ] {
             assert!(

@@ -32,7 +32,9 @@ mod profiles;
 mod string_enum;
 pub mod tls;
 
-pub use cookies::{CookieConfig, CookieLayout, CookieOverwrite, cookie_pairs};
+pub use cookies::{
+    CookieConfig, CookieLayout, CookieOrder, CookieOverwrite, CookieRank, cookie_pairs,
+};
 pub use emulation::{EmulationConfig, TransportConfig};
 pub use headers::{OrigHeaderName, OrigHeaders};
 pub use http1::Http1Config;

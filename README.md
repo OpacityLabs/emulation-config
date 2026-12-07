@@ -71,6 +71,7 @@ This crate has its own version. It pins wreq in `Cargo.toml` (and the exact comm
 | 0.3.x | `OpacityLabs/wreq` `v0.16.1-opacity.1`: upstream `v0.16.1` (btls, wreq-proto, http2 0.5.20). wreq needs its `tokio-rt` feature |
 | 0.4.x | `OpacityLabs/wreq` `v0.16.3-opacity.1`: upstream `v0.16.3`. wreq needs its `tokio-rt` feature |
 | 0.5.x | `OpacityLabs/wreq` `v0.16.3-opacity.1`, as 0.4.x. wreq needs its `tokio-rt` and `cookies` features |
+| 0.6.x | `OpacityLabs/wreq` `v0.16.3-opacity.1`, as 0.5.x |
 
 [CHANGELOG.md](CHANGELOG.md) records, for every release, the wreq it pins, whether the wire
 format changed, and which profiles changed.
@@ -98,8 +99,8 @@ Each profile is listed in the `profiles!` macro in `src/profiles.rs`. A test fai
 list and the `profiles/` folder match.
 
 The `cookies` setting is ours, not part of the wreq-util presets. The Chrome profiles use
-`CookieConfig::CHROME` and the Firefox profiles `CookieConfig::FIREFOX`, measured on Chrome 156
-and Firefox 157. The Safari profiles keep the default.
+`CookieConfig::CHROME`, the Firefox profiles `CookieConfig::FIREFOX` and the Safari profiles
+`CookieConfig::SAFARI`, measured on Chrome 156, Firefox 157 and Safari 27.2.
 
 ## Cookies
 
@@ -107,24 +108,31 @@ wreq takes the cookies for a request from a `wreq::cookie::CookieStore`, not fro
 `Emulation`. `EmulationConfig::cookies` describes how the client being emulated sends them, and
 the cookie store applies it:
 
-| Setting | Default | Chrome | Firefox |
-|---|---|---|---|
-| `layout` over HTTP/2 and HTTP/3 | `combined`: one field | `split`: one field per cookie | `split` |
-| `overwrite`: a cookie set again with a new value | `keep_creation_time`: keeps its place | `renew_on_new_value`: moves to the end | `keep_creation_time` |
-| `never_index_below`: HPACK "never indexed" for shorter fields | `null` | `null` | `20` |
+| Setting | Default | Chrome | Firefox | Safari |
+|---|---|---|---|---|
+| `layout` over HTTP/2 and HTTP/3 | `combined`: one field | `split`: one field per cookie | `split` | `split` |
+| `overwrite`: a cookie set again with a new value | `keep_creation_time`: keeps its place | `renew_on_new_value`: becomes the newest cookie | `keep_creation_time` | `renew_on_new_value` |
+| `order` after the longest path | `oldest_first` | `oldest_first` | `oldest_first` | `newest_first_by_second`: newest second first, then name in byte order |
+| `never_index_below`: HPACK "never indexed" for shorter fields | `null` | `null` | `20` | `20` |
 
 Over HTTP/1.x every setting gives one combined field, as RFC 6265 requires.
+
+The Safari preset also matches `URLSession` and `WKWebView` on macOS 27.2: `CFNetwork` builds the
+cookie fields for all three. Safari compares creation times in whole seconds, so the cookies of one
+response go by name, and a cookie set a second later goes before them.
 
 One HPACK difference stays. http2 0.5.20 never adds a cookie field to the HPACK table
 (`Header::skip_value_index`, a rule taken from nghttp2), so a field that is not marked "never
 indexed" goes out as a literal without indexing on every request. Chrome adds every cookie field
-to the table on its first request and then sends an index, and Firefox does the same for fields
-of 20 bytes or more. A capture of wreq with the Chrome and Firefox profiles shows this. Matching
-the browsers needs a change in http2. Both browsers sort
-longest path first, then oldest first. The store sorts, and calls
-`CookieOverwrite::renews_creation_time` when a response sets a cookie again, then
-`CookieConfig::request_cookies` to build the fields. `EmulationConfig::move_cookie_slot_to_header_order`
-puts the fields in their place in the header order.
+to the table on its first request and then sends an index. Firefox and Safari do the same for
+fields of 20 bytes or more. A capture of wreq with the Chrome and Firefox profiles shows this.
+Matching the browsers needs a change in http2.
+
+The cookie store does the rest. It keeps a creation time per cookie, in microseconds, and gives no
+two cookies the same time. It calls `CookieOverwrite::renews_creation_time` when a response sets a
+cookie again, sorts with `CookieOrder::compare`, then calls `CookieConfig::request_cookies` to
+build the fields. `EmulationConfig::move_cookie_slot_to_header_order` puts the fields in their
+place in the header order.
 
 ## Wire format
 
@@ -160,8 +168,9 @@ Decoded, a payload looks like this (values shortened):
   key and its setting. A reader on 0.4.x or older, like the fork, rejects an unknown top-level
   key. An unknown value of a known key, such as a new `layout` name, is still an error.
 - `cookies` is left out when it is the default (`{"layout":"combined","overwrite":
-  "keep_creation_time","never_index_below":null}`), so a config that does not set it writes the
-  same JSON as before. A reader on 0.4.x or older rejects a payload with the key.
+  "keep_creation_time","order":"oldest_first","never_index_below":null}`), so a config that does
+  not set it writes the same JSON as before. A reader on 0.4.x or older rejects a payload with the
+  key. A reader on 0.5.x drops `cookies.order` and keeps the other cookie settings.
 - `key_shares` names the groups directly (`["X25519MLKEM768", "X25519"]`, as in `curves_list`)
   and wins over `key_shares_limit`. The fork had no such key, so it is left out of the JSON when
   unset, and a reader on 0.3.x or older ignores it.
